@@ -35,6 +35,8 @@ export interface LeakKeySource {
   readonly target: (endpointId: string) => Promise<ModelRelayTarget>;
   /** A sign-in's tokens as hashes (the Environment DO's `signInLeakPatterns`); none when it is not signed in. */
   readonly signIn: (endpointId: string) => Promise<SignInLeakPatterns>;
+  /** Provider-instance API-key relay target ids (e.g. Antigravity `ag-<hash>`, SPI-1462) to include in leak checks. */
+  readonly providerTargets?: () => Promise<ReadonlyArray<string>>;
 }
 
 export interface LeakCredentials {
@@ -51,6 +53,10 @@ export const endpointLeakCredentials = async (source: LeakKeySource): Promise<Le
   const credentials: Array<NamedSecret> = [];
   const patterns: Array<CredentialPattern> = [];
   const notScanned: Array<{ readonly name: string; readonly where: "everywhere" }> = [];
+  const addTarget = async (id: string) => {
+    const target = await source.target(id);
+    if (target.ok && target.key !== null) credentials.push({ name: `endpoint:${id}`, value: target.key });
+  };
   for (const endpoint of (await source.endpoints()).endpoints) {
     if (isSignIn(endpoint.auth)) {
       const hashed = await source.signIn(endpoint.id);
@@ -58,8 +64,8 @@ export const endpointLeakCredentials = async (source: LeakKeySource): Promise<Le
       notScanned.push(...hashed.tooShort.map((name) => ({ name, where: "everywhere" as const })));
       continue;
     }
-    const target = await source.target(endpoint.id);
-    if (target.ok && target.key !== null) credentials.push({ name: `endpoint:${endpoint.id}`, value: target.key });
+    await addTarget(endpoint.id);
   }
+  for (const targetId of (await source.providerTargets?.()) ?? []) await addTarget(targetId);
   return { credentials, patterns, notScanned };
 };
