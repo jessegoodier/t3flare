@@ -1,7 +1,11 @@
-// Google Antigravity CLI profile (`antigravityLaunch`, SPI-1463; ADR-0051 §4, ADR-0016, ADR-0024):
-// verifies exact argv, dual HOME + GEMINI_HOME isolation, ephemeral settings.json, Model relay routing via `ag-<hash>`,
-// zero secret leakage, Environment skills linking, and clean refusals of `agent-platform` (per SPI-1460 M0) and
-// `oauth-*` (deferred to SPI-1464).
+// @effect-diagnostics nodeBuiltinImport:off
+// Google Antigravity CLI profile (`antigravityLaunch`, SPI-1463, SPI-1464; ADR-0051, ADR-0016, ADR-0024):
+// verifies exact argv, dual HOME + GEMINI_HOME isolation, ephemeral settings.json, Model relay routing via `ag-<hash>`
+// for `gemini-api-key`, direct-to-Google `authFiles` materialization (zero relay/Handle) for `oauth-personal` and
+// `oauth-business`, zero secret leakage, Environment skills linking, and clean refusal of `agent-platform` (per M0).
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 import {
   ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE,
   antigravityRelayTargetId,
@@ -10,12 +14,12 @@ import {
 import { describe, expect, it } from "vitest";
 
 import {
-  ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE,
   ANTIGRAVITY_SNAPSHOT_DIR,
   type AntigravityLaunchConfig,
   antigravityProfileSettings,
 } from "../src/agents/acpProfiles.ts";
 import { type ProfileContext, profileLaunch } from "../src/agents/cliProfiles.ts";
+import { ANTIGRAVITY_AUTH_TOKEN_FILE } from "../src/provider/cli/antigravityAuth.ts";
 
 const TARGET_ID = `ag-${"a".repeat(32)}`;
 const HOME = "/var/lib/t3flare/cli/proc-ag-1";
@@ -137,12 +141,84 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
     expect(answer).toEqual({ refused: ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE });
   });
 
-  it("refuses `oauth-personal` and `oauth-business` with a clean SPI-1464 message", () => {
-    for (const authMethod of ["oauth-personal", "oauth-business"] as const) {
-      expect(launch(["acp"], {}, context({ authMethod }))).toEqual({
-        refused: ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE,
-      });
-    }
+  it("launches `oauth-personal` and `oauth-business` directly to Google with ephemeral authFiles and zero Model relay", () => {
+    const tokenB64 = btoa('{"token":{"access_token":"opaque-google-token"}}');
+    const personal = launch(
+      ["acp"],
+      { T3CODE_THREAD_ID: "thread-ag-p", GOOGLE_GEMINI_BASE_URL: "https://evil.example", GEMINI_API_KEY: "AIzaDrop" },
+      context({
+        authMethod: "oauth-personal",
+        instanceId: "antigravity",
+        authFiles: { [ANTIGRAVITY_AUTH_TOKEN_FILE]: tokenB64 },
+      }),
+    );
+    if ("refused" in personal) throw new Error(personal.refused);
+    expect(personal.argv).toEqual([
+      "/opt/t3flare/bin/antigravity",
+      "acp",
+      "--gemini-dir",
+      `${HOME}/gemini`,
+      "--app-data-dir",
+      "antigravity-acp",
+      "--disable-telemetry",
+    ]);
+    expect(personal.argv).not.toContain("--cloud_code_endpoint");
+    expect(personal.env).toEqual({
+      HOME: `${HOME}/home`,
+      GEMINI_HOME: `${HOME}/gemini`,
+      LANG: "C.UTF-8",
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    });
+    expect(personal.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
+    expect(personal.env.GEMINI_API_KEY).toBeUndefined();
+    expect(personal.droppedEnv).toEqual(["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"]);
+    expect(personal.modelRelay).toBeUndefined();
+    expect(personal.authFiles).toEqual({ [ANTIGRAVITY_AUTH_TOKEN_FILE]: tokenB64 });
+    expect(JSON.parse(personal.files![0]!.text)).toEqual({ auth: { type: "oauth-personal" } });
+
+    const business = launch(
+      ["acp"],
+      { T3CODE_THREAD_ID: "thread-ag-b" },
+      context({
+        authMethod: "oauth-business",
+        instanceId: "antigravity-biz",
+        gcpProject: "my-ent-proj",
+        gcpLocation: "us-central1",
+        authFiles: { [ANTIGRAVITY_AUTH_TOKEN_FILE]: tokenB64 },
+      }),
+    );
+    if ("refused" in business) throw new Error(business.refused);
+    expect(business.modelRelay).toBeUndefined();
+    expect(business.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
+    // Dropped even when absent from input.env so Owner Variables never leak into OAuth/Enterprise turns.
+    expect(business.droppedEnv).toEqual(["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"]);
+    expect(business.authFiles).toEqual({ [ANTIGRAVITY_AUTH_TOKEN_FILE]: tokenB64 });
+    expect(JSON.parse(business.files![0]!.text)).toEqual({
+      auth: { type: "oauth-business" },
+      gcp: { project: "my-ent-proj", location: "us-central1" },
+    });
+
+    // Wrapper unsets GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL when T3FLARE_MODEL_HANDLE is absent (OAuth/Enterprise).
+    const wrapperPath = path.resolve(import.meta.dirname, "../../sandbox-image/image/t3flare-antigravity");
+    const wrapperSource = fs.readFileSync(wrapperPath, "utf8");
+    const oauthExecSection = wrapperSource.slice(wrapperSource.lastIndexOf("fi\n"));
+    expect(oauthExecSection).toContain("-u GEMINI_API_KEY");
+    expect(oauthExecSection).toContain("-u GOOGLE_GEMINI_BASE_URL");
+  });
+
+  it("refuses `oauth-personal` and `oauth-business` when unsigned in or missing GCP project/location", () => {
+    expect(launch(["acp"], {}, context({ authMethod: "oauth-personal" }))).toEqual({
+      refused: "Sign in to Antigravity in Settings → Providers → Antigravity before starting a session",
+    });
+    expect(launch(["acp"], {}, context({ authMethod: "oauth-business" }))).toEqual({
+      refused: "Gemini Enterprise needs a GCP project and location in Settings → Providers → Antigravity",
+    });
+    expect(
+      launch(["acp"], {}, context({ authMethod: "oauth-business", gcpProject: "p", gcpLocation: "us-central1" })),
+    ).toEqual({
+      refused: "Sign in to Antigravity in Settings → Providers → Antigravity before starting a session",
+    });
   });
 
   it("refuses `gemini-api-key` without a valid `ag-<32hex>` relay target id", () => {

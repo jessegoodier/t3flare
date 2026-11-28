@@ -2116,20 +2116,29 @@ Moved from U58 when its Commissary readers went (SPI-1176).
 - **Fix**: review the changed `ClaudeModelCatalog.ts` / `ProviderSettingsPanel.tsx` / `claude-agent-acp` code, update
   the matching file above, re-run `claudeDirectM0.docker.test.ts`, and refresh `upstream-fingerprint.json`.
 
-### U117. Antigravity CLI driver and profile over t3's Antigravity ACP stack (SPI-1463)
+### U117. Antigravity CLI driver, CLI sign-in, usage, and profile over t3's Antigravity ACP stack (SPI-1463, SPI-1464)
 
-- **Where**: `apps/environment/src/provider/cli/antigravityDriver.ts`, `apps/environment/src/agents/acpProfiles.ts`
-  (`antigravityLaunch`, `antigravityProfileSettings`), `apps/environment/src/provider/cli/nativeCalls.ts`
-  (`stripAntigravityToolSummary`), `apps/environment/src/agents/dotfiles.ts`, and
-  `apps/sandbox-image/image/t3flare-antigravity`. The driver layers over stock t3's `makeAntigravityProvider`,
-  `makeAntigravityAcpAdapterFlavor`, `makeAntigravityAcpRuntime`, `makeAntigravityAuth`, and `makeAcpAdapterV2`
-  (ADR-0001, ADR-0051):
+- **Where**: `apps/environment/src/provider/cli/antigravityDriver.ts`,
+  `apps/environment/src/provider/cli/antigravityAuth.ts`, `apps/environment/src/provider/cli/antigravityUsage.ts`,
+  `apps/environment/src/agents/acpProfiles.ts` (`antigravityLaunch`, `antigravityProfileSettings`),
+  `apps/environment/src/provider/cli/nativeCalls.ts` (`stripAntigravityToolSummary`),
+  `apps/environment/src/agents/dotfiles.ts`, and `apps/sandbox-image/image/t3flare-antigravity`. The driver layers
+  over stock t3's `makeAntigravityProvider`, `makeAntigravityAcpAdapterFlavor`, `makeAntigravityAcpRuntime`, and
+  `makeAcpAdapterV2` (ADR-0001, ADR-0051):
   - **No host `node:sqlite` or host file reads**: `makeAntigravityAcpAdapterFlavor` is called without `profileDirectory`
     so `AntigravityAdapterV2` skips host `node:sqlite` (`watchAntigravityPromptOutcome` / `AntigravityChildWork`), and
     `makeAntigravityAcpRuntime` receives `clientFileReads: false`.
-  - **Container-free readiness**: `probe` returns the pinned image version (`CLIS.antigravity.version`) and validates
-    Cloud Environment auth (`gemini-api-key` only in SPI-1463; `agent-platform` refused per M0 / ADR-0024 / ADR-0016;
-    `oauth-*` stubbed cleanly until SPI-1464) without spawning a Container, and `setup.canInstall` is pinned `false`.
+  - **Container-free readiness & warm DO KV catalog**: `probe` returns the pinned image version
+    (`CLIS.antigravity.version`) and validates Cloud Environment auth (`oauth-personal`, `oauth-business`,
+    `gemini-api-key`; `agent-platform` refused per M0 / ADR-0024 / ADR-0016) without spawning a Container, and
+    `setup.canInstall` is pinned `false`. Discovered models, `thought_level` options, and `supportedRuntimeModes` are
+    persisted secret-free in DO KV so snapshots stay warm across Environment DO restarts.
+  - **CLI sign-in & ACP usage (SPI-1464)**: `oauth-personal` (`agy acp --login`) and `oauth-business`
+    (`agy acp` + `/opt/t3flare/antigravity/browser/xdg-open` shim + `AuthRunner.forwardCallback` rewriting
+    `localhost` -> `127.0.0.1`) run in the Auth runner Container, seal `gemini/antigravity-acp/antigravity-oauth-token`
+    in `cliSignInStore`, wire `ProviderInstance.auth` (`setup.canAuthenticate: true`), run `refreshModels` in the Auth
+    runner (zero Projects required), and record per-turn ACP usage (`usage_update` / `PromptResponse.usage` under
+    `geminiPromptUsage: true`) in `t3flare_usage` without double-counting Model-relayed `gemini-api-key` turns.
   - **HTTP MCP relay & Direct permission auto-allow**: `makeRuntime` supplies HTTP MCP servers (`t3-code` rewritten via
     `t3McpForCli`, plus Direct relay servers with `Bearer <toolHandle>`) on `start`, `loadSession`, `resumeSession`, and
     `forkSession`. `isAntigravityRelayedMcpRequest` matches `agy` 1.5.19's `Run mcp_<server>_<tool>` and
@@ -2151,7 +2160,7 @@ Moved from U58 when its Commissary readers went (SPI-1176).
   unconditionally; changes `clientFileReads`, `httpMcpServers`, or `AntigravityProvider`'s `setup`/`onSessionStarted`
   contract; or a newer `agy` release changes `--gemini-dir`, `--app-data-dir`, `settings.json`,
   `GOOGLE_GEMINI_BASE_URL`, its MCP permission title format, `toolSummary`, or its `conversations/*.db` layout.
-- **Detection**: the upstream fingerprint ([T2](#gaps-in-detection)) watches `AntigravityAdapterV2.ts`'s `profileDirectory` guard, `AntigravityAcpSupport.ts`'s `clientFileReads` and MCP permission title regexes, `AntigravityProtocol.ts`'s `COMMAND_LINE_FIELDS`, and `AntigravitySkills.ts`'s `config/skills` root; typecheck pins t3's `AntigravityProvider`, `AntigravityAdapterV2`, `AntigravityAcpSupport`, and `AntigravityAuth` signatures; `test/antigravityDriver.test.ts`, `test/antigravityProfile.test.ts`, `test/nativeCalls.test.ts`, `test/dotfilesSeed.test.ts`, `test/launchPaths.test.ts`, and `test/docker/antigravityProfile.docker.test.ts` cover the driver, profile, permission disposition, canonical hashing, and real Container launch + SQLite snapshot/restore. **Silent**: a new `agy` MCP permission title format (causes double-prompting on Direct MCP tools, failing closed).
+- **Detection**: the upstream fingerprint ([T2](#gaps-in-detection)) watches `AntigravityAdapterV2.ts`'s `profileDirectory` guard and `geminiPromptUsage: true`, `AntigravityAcpSupport.ts`'s `clientFileReads` and MCP permission title regexes, `AntigravityProtocol.ts`'s `COMMAND_LINE_FIELDS`, `AntigravitySkills.ts`'s `config/skills` root, `AntigravityAuth.ts`'s `LOGIN_CODE_FIELD` and `acceptsCallback: true`, `antigravityAuthSupport.ts`'s `ANTIGRAVITY_AUTH_BROWSER_MARKER`, `parseAntigravityAuthorizationUrl`, and `antigravityLoginResponse`, `antigravityCallback.ts`'s `validateAntigravityCallbackUrl`, and `AntigravityProvider.ts`'s `sessionModelSlug`; typecheck pins t3's `AntigravityProvider`, `AntigravityAdapterV2`, `AntigravityAcpSupport`, and `AntigravityAuth` signatures; `test/antigravityDriver.test.ts`, `test/antigravityAuth.test.ts`, `test/antigravityUsage.test.ts`, `test/antigravityProfile.test.ts`, `test/nativeCalls.test.ts`, `test/dotfilesSeed.test.ts`, `test/launchPaths.test.ts`, and `test/docker/antigravityProfile.docker.test.ts` cover the driver, CLI sign-in, ACP usage, profile, permission disposition, canonical hashing, and real Container launch + SQLite snapshot/restore. **Silent**: a new `agy` MCP permission title format (causes double-prompting on Direct MCP tools, failing closed).
 - **Blast radius**: medium. Antigravity CLI turns fail or double-prompt Direct MCP tools; other providers are
   unaffected.
 - **Fix**: diff `t3code/apps/server/src/provider/Drivers/AntigravityDriver.ts`, `AntigravityProvider.ts`,
