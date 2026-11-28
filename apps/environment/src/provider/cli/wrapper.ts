@@ -70,6 +70,11 @@ export interface CliSession {
   readonly toolHandle: string;
   /** The model the session was opened with (SPI-1167: Codex's process provider is its model's). */
   model?: string;
+  /**
+   * ADR-0051, SPI-1466: true when this session's CLI process was launched using a direct CLI sign-in (talking straight
+   * to its vendor with materialized `authFiles`, bypassing the Model relay); false/undefined on the Model relay.
+   */
+  directCliSignIn?: boolean;
 }
 
 /** Sessions of one driver instance, by provider session id: shared by its client factory and its wrapper. */
@@ -526,6 +531,54 @@ export const wrapCliAdapter = (
             capabilities: cliCapabilities(runtime.providerSession.capabilities),
           },
           events,
+          ensureThread: (threadInput) => {
+            if (threadInput.modelSelection?.model !== undefined) {
+              session.model = threadInput.modelSelection.model;
+            }
+            return runtime.ensureThread(threadInput).pipe(Effect.provideService(CliSpawn, session));
+          },
+          resumeThread: (resumeInput) => {
+            if (resumeInput.modelSelection?.model !== undefined) {
+              session.model = resumeInput.modelSelection.model;
+            }
+            return runtime.resumeThread(resumeInput).pipe(Effect.provideService(CliSpawn, session));
+          },
+          ...(runtime.applyModelSelection === undefined
+            ? {}
+            : {
+                applyModelSelection: (
+                  selectionInput: Parameters<NonNullable<typeof runtime.applyModelSelection>>[0],
+                ) => {
+                  session.model = selectionInput.modelSelection.model;
+                  return runtime.applyModelSelection!(selectionInput).pipe(Effect.provideService(CliSpawn, session));
+                },
+              }),
+          ...(runtime.readThreadSnapshot === undefined
+            ? {}
+            : {
+                readThreadSnapshot: (snapshotInput: Parameters<NonNullable<typeof runtime.readThreadSnapshot>>[0]) =>
+                  runtime.readThreadSnapshot!(snapshotInput).pipe(Effect.provideService(CliSpawn, session)),
+              }),
+          ...(runtime.compactThread === undefined
+            ? {}
+            : {
+                compactThread: (compactInput: Parameters<NonNullable<typeof runtime.compactThread>>[0]) => {
+                  if (compactInput.modelSelection?.model !== undefined) {
+                    session.model = compactInput.modelSelection.model;
+                  }
+                  return runtime.compactThread!(compactInput).pipe(Effect.provideService(CliSpawn, session));
+                },
+              }),
+          ...(runtime.resumeTurn === undefined
+            ? {}
+            : {
+                resumeTurn: (resumeTurnIn: Parameters<NonNullable<typeof runtime.resumeTurn>>[0]) => {
+                  if (resumeTurnIn.modelSelection?.model !== undefined) {
+                    session.model = resumeTurnIn.modelSelection.model;
+                  }
+                  return runtime.resumeTurn!(resumeTurnIn).pipe(Effect.provideService(CliSpawn, session));
+                },
+              }),
           startTurn: (turn) =>
             Effect.gen(function* () {
               const cwd = turn.runtimePolicy.cwd ?? null;
@@ -533,6 +586,9 @@ export const wrapCliAdapter = (
               yield* takeEnvironmentSkills(cwd);
               session.runtimeMode = turn.runtimePolicy.runtimeMode;
               session.interactionMode = turn.runtimePolicy.interactionMode;
+              if (turn.modelSelection?.model !== undefined) {
+                session.model = turn.modelSelection.model;
+              }
               session.turnActive = true;
               live = {
                 threadId: turn.threadId,
@@ -576,6 +632,7 @@ export const wrapCliAdapter = (
               const sent = text === turn.message.text ? turn : { ...turn, message: { ...turn.message, text } };
               // A turn that never started ends here: no `turn.terminal` follows, and the hold and the Turn limit's timer would stay.
               yield* runtime.startTurn(sent).pipe(
+                Effect.provideService(CliSpawn, session),
                 Effect.provideService(CliTurn, { cwd }),
                 Effect.onError(() => turnEnded(session)),
               );
@@ -583,10 +640,13 @@ export const wrapCliAdapter = (
           // SPI-1389: a parked card's answer steered into a running turn tells the agent the same.
           steerTurn: (steer) =>
             Effect.gen(function* () {
+              if (steer.modelSelection?.model !== undefined) {
+                session.model = steer.modelSelection.model;
+              }
               const text = yield* park.answerText(steer.message, true);
-              yield* runtime.steerTurn(
-                text === steer.message.text ? steer : { ...steer, message: { ...steer.message, text } },
-              );
+              yield* runtime
+                .steerTurn(text === steer.message.text ? steer : { ...steer, message: { ...steer.message, text } })
+                .pipe(Effect.provideService(CliSpawn, session));
             }),
           respondToRuntimeRequest: (response) => {
             if (!response.requestId.startsWith(cardRequestPrefix(adapter.driver)))
@@ -619,7 +679,10 @@ export const wrapCliAdapter = (
                 }),
               );
             }
-            return runtime.forkThread(fork);
+            if (fork.modelSelection?.model !== undefined) {
+              session.model = fork.modelSelection.model;
+            }
+            return runtime.forkThread(fork).pipe(Effect.provideService(CliSpawn, session));
           },
           // t3's ACP adapter rolls back by starting a replacement agent process (SPI-1037): it is spawned as the session's,
           // with its thread and tool handle, as `openSession`'s is.

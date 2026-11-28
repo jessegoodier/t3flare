@@ -98,6 +98,52 @@ describe("the setup state in the drivers' snapshots", () => {
     expect(view(await Effect.runPromise(acp("claude")))).toMatchObject({ status: "ready", models: ["comm/c"] });
   });
 
+  it("Claude Code with CLI sign-in store enabled exposes canAuthenticate and CLI sign-in status (SPI-1466)", async () => {
+    let signedIn = false;
+    let endpoints: Array<ReturnType<typeof endpoint>> = [];
+    bindEnvironmentServices({
+      modelEndpoints: () => ({ revision: 1, endpoints }),
+      cliSignIns: {
+        available: true,
+        has: () => signedIn,
+        status: () =>
+          signedIn
+            ? { signedIn: true, updatedAt: 1, fileCount: 2, accountHint: "owner@example.com", mode: "claudeai" }
+            : { signedIn: false },
+        load: async () => undefined,
+        save: async () => undefined,
+        delete: async () => false,
+        list: () => [],
+      },
+    } as unknown as EnvironmentServices);
+
+    const signedOut = await Effect.runPromise(acp("claude"));
+    expect(signedOut.status).toBe("warning");
+    expect(signedOut.setup).toEqual({ canAuthenticate: true, canInstall: false });
+    expect(signedOut.auth).toMatchObject({ status: "unauthenticated", canLogout: false });
+    expect(signedOut.message).toContain("CLI sign-in");
+
+    // When Model endpoints are configured but no CLI sign-in is stored: provider is ready, auth stays unauthenticated
+    // so stock t3's Settings -> Providers -> Claude card still offers "Sign in".
+    endpoints = [endpoint("comm", "anthropic-messages", ["c"])];
+    const relayOnly = await Effect.runPromise(acp("claude"));
+    expect(relayOnly.status).toBe("ready");
+    expect(relayOnly.setup).toEqual({ canAuthenticate: true, canInstall: false });
+    expect(relayOnly.auth).toMatchObject({ status: "unauthenticated", canLogout: false });
+
+    signedIn = true;
+    const ready = await Effect.runPromise(acp("claude"));
+    expect(ready.status).toBe("ready");
+    expect(ready.setup).toEqual({ canAuthenticate: true, canInstall: false });
+    expect(ready.auth).toMatchObject({
+      status: "authenticated",
+      canLogout: true,
+      label: "Claude CLI sign-in",
+      email: "owner@example.com",
+    });
+    expect(ready.models.length).toBeGreaterThan(0);
+  });
+
   it("OpenCode: needs setup with no endpoint of its APIs", async () => {
     bind(endpoint("gem", "google-generative-ai", ["g"]));
     const empty = view(await Effect.runPromise(acp("opencode")));

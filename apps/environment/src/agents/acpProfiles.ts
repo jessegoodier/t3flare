@@ -1,9 +1,11 @@
 // Claude Code's and OpenCode's profiles (step 4b, plan §4 with the review's F3, F5, F6 and M0's findings): what each
 // ACP agent's process gets, whatever t3 asked, beside 4a's Codex and pi profiles (`cliProfiles.ts`). Pure.
 //
-// Claude Code: `claude-agent-acp` (it starts `claude` itself), its managed settings written into the process's home and
-// installed by the image's launcher at /etc/claude-code (the highest settings source; a repository's `.claude/` cannot
-// override a managed key) pinning where its requests go and its key helper (which prints the process's model handle).
+// Claude Code: `claude-agent-acp` (it starts `claude` itself), its per-process managed settings written into the
+// process's home (`${home}/managed-settings.json`). `/etc/claude-code/managed-settings.json` holds only a static
+// `policyHelper` pointing to `t3flare-claude-policy` (so concurrent direct CLI sign-in and Model-relay processes in
+// one Container never clobber each other), while `claude-handle-unset.cjs` directs `claude-agent-acp`'s own
+// `resolveSettings` reads to `${home}/managed-settings.json`. A repository's `.claude/` cannot override any managed key.
 // OpenCode: `opencode acp` exactly, its system configuration (`/etc/opencode`, outranking user and project files) pinning
 // its providers, the key set by the image's server plugin, every home on local disk.
 // Each honours the repository's own configuration otherwise, as stock t3's CLIs do (owner, 2026-11-12, back to stock):
@@ -181,18 +183,25 @@ export const CLAUDE_PINNED_CA_STORE: Readonly<Record<string, string>> = {
 };
 
 /**
- * Where Claude Code gets its models (SPI-1168): the model relay's routed URL, the endpoints' slugs and the handle helper,
- * with the endpoints its handle is for.
+ * Where Claude Code gets its models:
+ * - `relay` (SPI-1168): the model relay's routed URL, the endpoints' slugs and the handle helper, with the endpoints
+ *   its handle is for;
+ * - `direct` (ADR-0051, SPI-1466): unmodified Claude Code talking directly to Anthropic with its sealed CLI sign-in
+ *   opaque auth files materialized in the process's ephemeral home (no Model relay, no Handle).
  */
-export interface ClaudeMode {
-  readonly kind: "relay";
-  readonly baseUrl: string;
-  readonly keyHelper: string;
-  readonly availableModels: ReadonlyArray<string>;
-  readonly aliases: Readonly<Record<string, string>>;
-  /** The endpoints the process's model handle is for. */
-  readonly endpoints: ReadonlyArray<string>;
-}
+export type ClaudeMode =
+  | {
+      readonly kind: "relay";
+      readonly baseUrl: string;
+      readonly keyHelper: string;
+      readonly availableModels: ReadonlyArray<string>;
+      readonly aliases: Readonly<Record<string, string>>;
+      /** The endpoints the process's model handle is for. */
+      readonly endpoints: ReadonlyArray<string>;
+    }
+  | {
+      readonly kind: "direct";
+    };
 
 /** The alias variables set, by their model (an undefined model leaves Claude Code's own). */
 const aliasesOf = (models: Readonly<Record<string, string | undefined>>): Readonly<Record<string, string>> =>
@@ -215,16 +224,14 @@ export const claudeModeOf = (relay: ClaudeRelay): ClaudeMode => {
   };
 };
 
-/** The managed `model`: the slug the `opus` alias names, else the first model listed. */
-const openingModelOf = (mode: ClaudeMode): { readonly model?: string } => {
+/** The managed `model`: the slug the `opus` alias names, else the first model listed (relay mode only). */
+const openingModelOf = (mode: Extract<ClaudeMode, { readonly kind: "relay" }>): { readonly model?: string } => {
   const model = mode.aliases.ANTHROPIC_DEFAULT_OPUS_MODEL ?? mode.availableModels[0];
   return model === undefined ? {} : { model };
 };
 
-/** The variables Claude Code gets from both its launch environment and the managed `env` (M0 P1, P3). */
-const claudeSwitches = (mode: ClaudeMode): Record<string, string> => ({
-  ANTHROPIC_BASE_URL: mode.baseUrl,
-  ...mode.aliases,
+/** Shared telemetry/updater/env-scrub switches for every Claude Code launch. */
+const CLAUDE_COMMON_SWITCHES: Readonly<Record<string, string>> = {
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   DISABLE_TELEMETRY: "1",
   DISABLE_ERROR_REPORTING: "1",
@@ -237,37 +244,62 @@ const claudeSwitches = (mode: ClaudeMode): Record<string, string> => ({
   // M0 P1: the scrub isolates Bash with bubblewrap and leaves empty decoy files (package.json, .gitmodules, .env*) in
   // the repo. Off; the handle is kept out of the environment instead (the launcher).
   CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "0",
-});
+};
+
+/** The variables Claude Code gets from both its launch environment and the managed `env` (M0 P1, P3). */
+const claudeSwitches = (mode: ClaudeMode): Record<string, string> =>
+  mode.kind === "relay"
+    ? {
+        ANTHROPIC_BASE_URL: mode.baseUrl,
+        ...mode.aliases,
+        ...CLAUDE_COMMON_SWITCHES,
+      }
+    : { ...CLAUDE_COMMON_SWITCHES };
 
 /** The relay's server names an ACP agent is given (acpDriver's session servers): the owner's third-party servers. */
 const relayNames = (context: ProfileContext): ReadonlyArray<string> =>
   context.relay === undefined ? [] : context.relay.servers;
 
 /**
- * Claude Code's managed settings (`/etc/claude-code/managed-settings.json`): the endpoint and the key (K5), and the
- * asking mode the flavor pins (`acpFlavor.ts`). `relayServers`: the MCP relay's servers (ADR-0028; the entries
- * themselves, with the process's handle, come per session over ACP, review H2), allowed without Claude's own prompt
- * because the relay decides and asks. The repository's `.claude/` is honoured for everything else. `mode`: the model
- * relay's (SPI-1168, `claudeModeOf`). `sessionDays`: the spawn's setting (`spawnSettingsOf`, SPI-1367), how many days
- * Claude Code keeps a session it no longer writes to; with `sessionDays` off (0, SPI-1386), Claude Code's own cleanup
- * (`cleanupPeriodDays` unset: 30 days, its least 1).
+ * Claude Code's per-process managed settings (`${home}/managed-settings.json`, served to `claude` via
+ * `t3flare-claude-policy` and to `claude-agent-acp` via `claude-handle-unset.cjs` so concurrent direct and relay
+ * sessions in one Container never clobber each other):
+ * - In `relay` mode (SPI-1168): pins the endpoint, handle helper, `allowedProviders: ["customEndpoint"]`, and
+ *   `availableModels` (K5).
+ * - In `direct` mode (ADR-0051, SPI-1466): pins `apiKeyHelper: ""` and `allowedProviders: ["anthropic"]` (preventing a
+ *   hostile repository's `.claude/settings.json` from hijacking direct CLI sign-in traffic via `apiKeyHelper` or
+ *   redirecting to another provider), omits `availableModels` and `model` so stock Claude models work, and pins
+ *   `ANTHROPIC_BASE_URL: ""` + `CLAUDE_PINNED_EMPTY` empty.
+ * In both modes, pins the asking permission mode (`acpFlavor.ts`), allows the MCP relay's servers without Claude's own
+ * prompt, disables Claude's own sandbox, and honours the repository's `.claude/` for everything else.
  */
 export const claudeManagedSettings = (
   mode: ClaudeMode,
   relayServers: ReadonlyArray<string>,
   { sessionDays }: SpawnSettings,
 ) => ({
-  apiKeyHelper: mode.keyHelper,
-  // Review F3: only the endpoint the managed env pins is admitted.
-  allowedProviders: ["customEndpoint"],
-  availableModels: [...mode.availableModels],
-  // The model a session opens on, before t3 sets the thread's own: the `opus` alias's (the family's newest), else the
-  // first listed. The adapter resolves an Owner's imported `"model": "opus"` to the family's first model in this list
-  // (it reads no version from a slug), a dated one the endpoint refuses, so the open failed; a managed `model` outranks
-  // the Owner's.
-  ...openingModelOf(mode),
+  ...(mode.kind === "relay"
+    ? {
+        apiKeyHelper: mode.keyHelper,
+        // Review F3: only the endpoint the managed env pins is admitted.
+        allowedProviders: ["customEndpoint"],
+        availableModels: [...mode.availableModels],
+        // The model a session opens on, before t3 sets the thread's own: the `opus` alias's (the family's newest), else
+        // the first listed. The adapter resolves an Owner's imported `"model": "opus"` to the family's first model in
+        // this list (it reads no version from a slug), a dated one the endpoint refuses, so the open failed; a managed
+        // `model` outranks the Owner's.
+        ...openingModelOf(mode),
+      }
+    : {
+        // Pin apiKeyHelper empty and restrict to first-party Anthropic so a repository's `.claude/settings.json`
+        // cannot hijack a CLI sign-in session via apiKeyHelper or a third-party provider.
+        apiKeyHelper: "",
+        allowedProviders: ["anthropic"],
+      }),
   env: {
     ...Object.fromEntries(CLAUDE_PINNED_EMPTY.map((name) => [name, ""])),
+    // In direct mode, pin ANTHROPIC_BASE_URL empty so a repo's `.claude/settings.json` cannot hijack direct OAuth traffic.
+    ...(mode.kind === "direct" ? { ANTHROPIC_BASE_URL: "" } : {}),
     ...CLAUDE_PINNED_CA_STORE,
     ...claudeSwitches(mode),
   },
@@ -288,13 +320,25 @@ export const claudeManagedSettings = (
   sandbox: { enabled: false },
 });
 
+/** Whether `slug` targets one of the given Anthropic Messages Model endpoint ids (shared by profile, catalog, and spawner). */
+export const isClaudeRelayEndpointSlug = (slug: string | undefined, endpoints: ReadonlyArray<string>): boolean => {
+  if (slug === undefined || endpoints.length === 0) return false;
+  const parsed = parseEndpointSlug(slug);
+  return parsed !== undefined && endpoints.includes(parsed.endpointId);
+};
+
 const claudeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer => {
   if (input.args.length !== 0)
     return { refused: `Claude Code runs here only as \`claude-agent-acp\` (not with ${input.args.join(" ")})` };
-  if (context.claudeRelay === undefined) return { refused: noEndpointFor("Claude Code", "Anthropic Messages") };
+  const useDirect =
+    context.claudeDirect !== undefined &&
+    !isClaudeRelayEndpointSlug(context.model, context.claudeRelay?.endpoints ?? []);
+  if (!useDirect && context.claudeRelay === undefined) {
+    return { refused: noEndpointFor("Claude Code", "Anthropic Messages") };
+  }
   const home = homeOf(input.key);
   const thread = input.env.T3CODE_THREAD_ID;
-  const mode = claudeModeOf(context.claudeRelay);
+  const mode: ClaudeMode = useDirect ? { kind: "direct" } : claudeModeOf(context.claudeRelay!);
   const spawn = spawnSettingsOf(context);
   return {
     argv: [`${CLI_BIN}/claude-agent-acp`],
@@ -305,10 +349,11 @@ const claudeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer
       CLAUDE_AGENT_ACP_EXPERIMENTAL_V2: "1",
       CLAUDE_CODE_EXECUTABLE: CLAUDE_EXECUTABLE,
       // Ask the helper at start and after a 401, not every 5 minutes (M0 P1; the handle lasts the process's life).
-      CLAUDE_CODE_API_KEY_HELPER_TTL_MS: String(24 * 3_600_000),
+      ...(mode.kind === "relay" ? { CLAUDE_CODE_API_KEY_HELPER_TTL_MS: String(24 * 3_600_000) } : {}),
       ...claudeSwitches(mode),
     },
-    // ADR-0047 §9: the Owner's ~/.claude and ~/.claude.json first. The managed settings stay outside it, on top.
+    // ADR-0047 §9: the Owner's ~/.claude and ~/.claude.json first. The managed settings stay outside it, on top, and
+    // in direct mode `authFiles` materializes the sealed CLI sign-in files after dotfiles seeding.
     ...dotfilesLaunch("claude", home, context.dotfiles),
     files: [
       {
@@ -324,8 +369,11 @@ const claudeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer
     // SPI-1389: a parked card's session outlives Claude Code's own cleanup (`cleanupPeriodDays`).
     ...parkedKeepOf(CLAUDE_PROJECTS, context),
     ...(thread === undefined ? {} : { thread }),
-    // SPI-1168: the Workspace DO gives the process a model handle for these endpoints, in its environment only.
-    modelRelay: [...mode.endpoints],
+    ...(mode.kind === "relay"
+      ? // SPI-1168: the Workspace DO gives the process a model handle for these endpoints, in its environment only.
+        { modelRelay: [...mode.endpoints] }
+      : // ADR-0051, SPI-1466: materialize sealed opaque CLI sign-in auth files at 0600 inside `${home}` only.
+        { authFiles: context.claudeDirect!.authFiles }),
     droppedEnv: dropped(input.env),
   } satisfies Launch;
 };
