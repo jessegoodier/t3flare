@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Scans staged changes for secrets with gitleaks, using the same rules and allowlists as CI (.github/workflows/ci.yml).
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+
+find_gitleaks() {
+  if command -v gitleaks >/dev/null 2>&1; then
+    command -v gitleaks
+    return 0
+  fi
+  if [ -x "${HOME}/.local/share/mise/shims/gitleaks" ]; then
+    printf '%s\n' "${HOME}/.local/share/mise/shims/gitleaks"
+    return 0
+  fi
+  if command -v mise >/dev/null 2>&1; then
+    mise which gitleaks 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+if ! GITLEAKS_BIN="$(find_gitleaks)"; then
+  echo "pre-commit: gitleaks is not installed. Run 'mise install' at the repository root before committing." >&2
+  exit 1
+fi
+
+exec "$GITLEAKS_BIN" git --staged --no-banner --redact --exit-code 1 \
+  --config "$ROOT/.gitleaks.toml" \
+  --gitleaks-ignore-path "$ROOT/.gitleaksignore" \
+  "$ROOT"

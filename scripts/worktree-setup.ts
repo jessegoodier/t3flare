@@ -11,6 +11,7 @@
 import * as path from "node:path";
 
 import { configureAdrMergeDriver } from "./lib/adrMergeDriver.ts";
+import { configureGitHooks } from "./lib/gitHooks.ts";
 import { worktreeSetup } from "./lib/worktreeSetup.ts";
 
 const PREFIX = "t3code setup:";
@@ -28,5 +29,13 @@ const driver = configureAdrMergeDriver(root);
 if (driver.kind === "configured") console.log(`${DRIVER_PREFIX} ${driver.message}`);
 if (driver.kind === "failed") {
   console.error(`${DRIVER_PREFIX} ${driver.message}`);
+  process.exit(1);
+}
+
+const HOOKS_PREFIX = "git hooks:";
+const hooks = configureGitHooks(root);
+if (hooks.kind === "configured") console.log(`${HOOKS_PREFIX} ${hooks.message}`);
+if (hooks.kind === "failed") {
+  console.error(`${HOOKS_PREFIX} ${hooks.message}`);
   process.exit(1);
 }
