@@ -1,23 +1,23 @@
 /**
- * Registers t3flare's GitHub App (ADR-0013) through GitHub's manifest flow and hands its secrets to the deploys. Run from a workstation with
- * `gh` signed in as the owner, and a browser:
+ * Registers t3flare's GitHub App (ADR-0013) through GitHub's manifest flow and hands its secrets to the deploys. Run
+ * from a workstation with a browser (and `gh` signed in only if writing CI secrets to a Deployment repository):
  *
- *   pnpm --filter @t3flare/infra run github-app:setup [--name t3flare] [--repo owner/name]
+ *   pnpm --filter @t3flare/infra run github-app:setup [--name t3flare] [--repo owner/name] [--no-ci]
  *
  * The repository (the Deployment repository, whose environment `bump` gets the app's secrets) is `--repo`, else
- * GITHUB_REPOSITORY, from the shell or ~/.config/t3flare/dev.env; there is no default (docs/deploy.md).
+ * GITHUB_REPOSITORY from the shell or ~/.config/t3flare/dev.env. When unset (or with `--no-ci`), CI secret setup is
+ * skipped and secrets are written only to ~/.config/t3flare/dev.env.
  *
  * 1. It serves a page on 127.0.0.1 that posts the manifest (`githubAppManifest`) to GitHub; you confirm the app's name
  *    there, and GitHub sends you back with a code the app's ID and private key are fetched with. GitHub shows the key
  *    only then.
- * 2. It writes T3FLARE_GITHUB_APP_ID and T3FLARE_GITHUB_APP_PRIVATE_KEY into ~/.config/t3flare/dev.env (0600) and into
- *    the repo's GitHub environment `bump` (`gh secret set`, the value on stdin), at once, so the key is kept before
- *    anything else can fail. Nothing is printed. No other copy is kept: a lost key is replaced from the app's settings.
+ * 2. It writes T3FLARE_GITHUB_APP_ID and T3FLARE_GITHUB_APP_PRIVATE_KEY into ~/.config/t3flare/dev.env (0600) and, when
+ *    a Deployment repository is configured, into its GitHub environment `bump` (`gh secret set`, the value on stdin).
+ *    Nothing is printed. No other copy is kept: a lost key is replaced from the app's settings.
  * 3. It sends you to install the app on your account, choosing Only select repositories (the fixture repo and the repos
  *    the cloud should work on), then mints a token for each installation to check it.
  *
- * The app is registered under your own account and is public, so it could also be installed on an organization (an
- * installation by anyone else gives t3flare their repos, nothing of yours).
+ * The app is registered under your own account as private by default.
  */
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalFetch:off globalTimers:off globalDate:off -- a local script, not a Worker.
 import { spawn } from "node:child_process";
@@ -31,7 +31,7 @@ import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { GitHubApp, notInstalledOn } from "@t3flare/github-app/app";
 
-import { requiredSetting } from "../apps/environment/scripts/lib/deploymentSettings.ts";
+import { optionalSetting } from "../apps/environment/scripts/lib/deploymentSettings.ts";
 import {
   type GitHubAppManifest,
   githubAppManifest,
@@ -57,12 +57,14 @@ const { values: args } = parseArgs({
     name: { type: "string", default: "t3flare" },
     repo: { type: "string" },
     environment: { type: "string", multiple: true },
+    "no-ci": { type: "boolean", default: false },
   },
 });
 
-/** The repository whose environments get the app's secrets: `--repo`, else GITHUB_REPOSITORY. */
+/** The repository whose environments get the app's secrets: `--repo`, else GITHUB_REPOSITORY (optional for laptop-only deploys). */
 const repo = (() => {
-  const setting = requiredSetting(
+  if (args["no-ci"]) return undefined;
+  const setting = optionalSetting(
     { GITHUB_REPOSITORY: args.repo ?? process.env.GITHUB_REPOSITORY },
     "GITHUB_REPOSITORY",
   );
@@ -223,6 +225,11 @@ const storeSecrets = async (app: Registered) => {
   await writeFile(DEV_ENV, withDevEnvValues(before, values), { mode: 0o600 });
   await chmod(DEV_ENV, 0o600);
   console.log(`Wrote ${Object.keys(values).join(" and ")} into ${DEV_ENV}.`);
+
+  if (repo === undefined) {
+    console.log("Skipped GitHub Actions secrets (no GITHUB_REPOSITORY set).");
+    return;
+  }
 
   for (const environment of environments) {
     for (const [name, value] of Object.entries(values)) {

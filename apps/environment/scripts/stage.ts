@@ -185,10 +185,15 @@ switch (command) {
   case "deploy": {
     if (stage === "prod") {
       const git = (...args: Array<string>) => spawnSync("git", args, { cwd: here, encoding: "utf8" }).stdout.trim();
-      // CI checks out a detached HEAD; the pushed ref says which branch it is.
-      const branch = inCI ? process.env.GITHUB_REF : `refs/heads/${git("branch", "--show-current")}`;
-      if (branch !== "refs/heads/main" || git("status", "--porcelain") !== "") {
-        console.error("t3flare: prod deploys only from a clean checkout of main");
+      const dirty = git("status", "--porcelain") !== "";
+      // CI checks out a detached HEAD and must deploy only from main; local deploys may use a clean personal branch.
+      if (inCI) {
+        if (process.env.GITHUB_REF !== "refs/heads/main" || dirty) {
+          console.error("t3flare: prod deploys in CI only from a clean checkout of main");
+          process.exit(2);
+        }
+      } else if (dirty) {
+        console.error("t3flare: prod deploys only from a clean git checkout");
         process.exit(2);
       }
       // prod is served at its custom domain (alchemy.run.ts); a deploy without it would drop that host from Access.

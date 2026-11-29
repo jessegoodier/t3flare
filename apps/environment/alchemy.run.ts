@@ -178,9 +178,6 @@ export default Alchemy.Stack(
     const serviceToken = yield* Cloudflare.Access.ServiceToken("AdminServiceToken", {
       name: `${name}-admin`,
       duration: "8760h",
-      // Prod's secret was rotated on 2026-11-15, after it was printed in an agent's session; the old one stopped working
-      // within the hour. Bump the version to rotate again.
-      ...(stage === "prod" ? { clientSecretVersion: 2, previousClientSecretExpiresAt: "2026-11-15T13:00:00Z" } : {}),
     });
     const admin = yield* Cloudflare.Access.Application("AdminAccess", {
       name: `${name} admin`,
@@ -416,7 +413,10 @@ export default Alchemy.Stack(
       observability: { enabled: true, logs: { enabled: true, invocationLogs: true } },
     });
 
-    if (domain !== "") {
+    // Set T3FLARE_SKIP_RATE_LIMIT=1 when prod's zone already has Cloudflare WAF rate-limiting rules you do not want overwritten.
+    const skipRateLimit = (yield* Config.String("T3FLARE_SKIP_RATE_LIMIT").pipe(Config.withDefault(""))) === "1";
+
+    if (domain !== "" && !skipRateLimit) {
       // Owns the zone's whole http_ratelimit entrypoint (one per zone; the Free plan allows one rule in it), so only one
       // stage may have a domain in a given zone.
       const { accountId } = yield* yield* Cloudflare.CloudflareEnvironment;

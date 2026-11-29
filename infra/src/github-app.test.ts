@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { isManifestCode, manifestConversionUrl, withDevEnvValues } from "./github-app.ts";
+import { githubAppManifest, isManifestCode, manifestConversionUrl, withDevEnvValues } from "./github-app.ts";
 
 /** What `set -a; . file` gives bash for `name`, as a deploy from a workstation loads dev.env. */
 const sourced = (text: string, name: string): string => {
@@ -59,5 +59,27 @@ describe("the registration's code the setup exchanges for the app", () => {
       expect(isManifestCode(code)).toBe(false);
       expect(() => manifestConversionUrl(code)).toThrow(/not one it hands out/);
     }
+  });
+});
+
+describe("the GitHub App manifest", () => {
+  it("registers as private with minimal repository permissions", () => {
+    const manifest = githubAppManifest({
+      name: "t3flare",
+      homepage: "https://example.com",
+      redirect: "http://127.0.0.1:1234/registered",
+    });
+
+    expect(manifest.public).toBe(false);
+    expect(Object.keys(manifest.default_permissions).sort()).toEqual([
+      "actions",
+      "checks",
+      "contents",
+      "issues",
+      "metadata",
+      "pull_requests",
+      "statuses",
+      "workflows",
+    ]);
   });
 });

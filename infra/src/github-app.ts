@@ -3,9 +3,9 @@
 import { GITHUB_APP_PERMISSIONS } from "@t3flare/github-app/permissions";
 
 /**
- * The manifest GitHub registers the app from: public (so it can be installed on the owner's organizations too), with
- * `GITHUB_APP_PERMISSIONS`, no webhook of its own (Triggers make repo webhooks instead, ADR-0049), and back to the setup
- * once registered.
+ * The manifest GitHub registers the app from: private (only the owner's account can install it; change in GitHub App
+ * settings if you later want to install it on an organization), with `GITHUB_APP_PERMISSIONS`, no webhook of its own
+ * (Triggers make repo webhooks instead, ADR-0049), and back to the setup once registered.
  */
 export const githubAppManifest = (options: {
   readonly name: string;
@@ -15,7 +15,7 @@ export const githubAppManifest = (options: {
   name: options.name,
   url: options.homepage,
   redirect_url: options.redirect,
-  public: true,
+  public: false,
   default_permissions: GITHUB_APP_PERMISSIONS,
   default_events: [],
 });
